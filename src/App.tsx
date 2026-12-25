@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { SpeedInsights } from '@vercel/speed-insights/react';
 import { Navbar, AppTab } from './components/Navbar';
 import { CameraViewfinder } from './components/CameraViewfinder';
 import { DualFramingPreview } from './components/DualFramingPreview';
@@ -161,6 +162,8 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <SpeedInsights />
     </div>
   );
 }
