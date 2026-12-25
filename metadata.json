@@ -1,0 +1,6 @@
+{
+  "name": "DuoCapture - Dual 9:16 & 16:9 Camera Engine",
+  "description": "Native Android camera application that records one physical camera session and produces synchronized vertical (9:16) and horizontal (16:9) 4K/1080p video files via EGL & MediaCodec.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

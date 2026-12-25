@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">DuoCapture</string>
+    <string name="camera_permission_title">Camera Access Required</string>
+    <string name="camera_permission_desc">DuoCapture uses the physical camera sensor to simultaneously capture vertical 9:16 and horizontal 16:9 recordings.</string>
+    <string name="audio_permission_title">Microphone Access</string>
+    <string name="audio_permission_desc">Audio is captured once and multiplexed synchronously into both vertical and horizontal output files.</string>
+    <string name="mode_dual">DUAL</string>
+    <string name="mode_portrait">PORTRAIT</string>
+    <string name="mode_landscape">LANDSCAPE</string>
+    <string name="record_start">Start Recording</string>
+    <string name="record_stop">Stop Recording</string>
+</resources>
