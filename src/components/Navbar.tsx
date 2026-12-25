@@ -38,8 +38,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   ];
 
   return (
-    <header className="sticky top-0 z-40 h-16 bg-[#090A0B]/92 backdrop-blur-md border-b border-white/[0.08]">
-      <div className="max-w-[1440px] mx-auto px-5 sm:px-8 h-full flex items-center justify-between gap-8">
+    <header className="sticky top-0 z-40 bg-[#090A0D]/95 backdrop-blur-md border-b border-white/[0.08]">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-8 h-14 md:h-16 flex items-center justify-between gap-6 sm:gap-8">
         {/* Zone 1: Clean single-line wordmark */}
         <button
           type="button"
@@ -94,7 +94,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
       {/* Compact mobile navigation row */}
       <nav
-        className="md:hidden flex items-center gap-5 px-5 h-10 bg-[#090A0B] border-b border-white/[0.08] overflow-x-auto"
+        className="md:hidden flex items-center gap-5 px-4 h-9 bg-[#090A0D] border-t border-white/[0.06] overflow-x-auto"
         aria-label="Mobile navigation"
       >
         {navItems.map((item) => {

@@ -869,6 +869,55 @@ export class DualRecorderService {
     return this.horizontalCanvas;
   }
 
+  public async captureDualPhoto(mode: RecordingMode): Promise<{
+    ok: boolean;
+    error?: string;
+    vertical?: { blob: Blob; url: string; filename: string; width: number; height: number };
+    horizontal?: { blob: Blob; url: string; filename: string; width: number; height: number };
+  }> {
+    if (this.activeSource === 'webcam' && !this.isWebcamReady) {
+      return { ok: false, error: 'Allow camera access before capturing a photo.' };
+    }
+
+    const toJpeg = (canvas: HTMLCanvasElement): Promise<Blob | null> =>
+      new Promise((resolve) => canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.94));
+
+    const date = new Date();
+    const pad = (n: number) => n.toString().padStart(2, '0');
+    const stamp = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}_${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+
+    const [vBlob, hBlob] = await Promise.all([
+      mode === 'DUAL' || mode === 'PORTRAIT' ? toJpeg(this.verticalCanvas) : Promise.resolve(null),
+      mode === 'DUAL' || mode === 'LANDSCAPE' ? toJpeg(this.horizontalCanvas) : Promise.resolve(null)
+    ]);
+
+    if (!vBlob && !hBlob) {
+      return { ok: false, error: 'Could not capture frame from camera.' };
+    }
+
+    return {
+      ok: true,
+      vertical: vBlob
+        ? {
+            blob: vBlob,
+            url: URL.createObjectURL(vBlob),
+            filename: `DuoCapture_${stamp}_9x16.jpg`,
+            width: this.verticalCanvas.width,
+            height: this.verticalCanvas.height
+          }
+        : undefined,
+      horizontal: hBlob
+        ? {
+            blob: hBlob,
+            url: URL.createObjectURL(hBlob),
+            filename: `DuoCapture_${stamp}_16x9.jpg`,
+            width: this.horizontalCanvas.width,
+            height: this.horizontalCanvas.height
+          }
+        : undefined
+    };
+  }
+
   public destroy() {
     if (this.animFrameId) cancelAnimationFrame(this.animFrameId);
     this.stopCurrentStream();

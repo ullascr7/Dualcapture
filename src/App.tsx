@@ -27,7 +27,7 @@ export default function App() {
     audioEnabled: true,
     audioSampleRate: 48000,
     audioBitrateKbps: 256,
-    gridLines: true,
+    gridLines: false,
     stabilization: true,
     countdownSec: 0
   });
@@ -78,7 +78,7 @@ export default function App() {
             settings={settings}
             onUpdateSettings={setSettings}
             onRecordingCompleted={handleRecordingCompleted}
-            onOpenFraming={() => setActiveTab('framing')}
+            onOpenGallery={() => setActiveTab('gallery')}
             onOpenSettings={() => setIsSettingsOpen(true)}
           />
         )}
@@ -106,12 +106,14 @@ export default function App() {
         )}
       </main>
 
-      <footer className="border-t border-white/[0.06] py-5 mt-8">
-        <div className="max-w-[1440px] mx-auto px-5 sm:px-8 flex flex-wrap items-center justify-between gap-3 text-xs text-[#71717A]">
-          <span>DuoCapture — Native Android Dual-Aspect Camera</span>
-          <span className="font-mono-tech">Camera2 · EGL14 · MediaCodec · MediaStore</span>
-        </div>
-      </footer>
+      {activeTab !== 'camera' && (
+        <footer className="border-t border-white/[0.06] py-5 mt-8">
+          <div className="max-w-[1440px] mx-auto px-5 sm:px-8 flex flex-wrap items-center justify-between gap-3 text-xs text-[#71717A]">
+            <span>DuoCapture — Native Android Dual-Aspect Camera</span>
+            <span className="font-mono-tech">Camera2 · EGL14 · MediaCodec · MediaStore</span>
+          </div>
+        </footer>
+      )}
 
       <RecordingCompleteModal
         session={completedSession}

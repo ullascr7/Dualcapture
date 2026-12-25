@@ -1,38 +1,41 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ChevronLeft,
+  SlidersHorizontal,
+  Camera,
   Mic,
   MicOff,
-  Grid3X3,
-  Upload,
-  Camera,
-  SlidersHorizontal,
-  Crosshair,
-  RotateCcw,
-  Maximize2,
-  MoveHorizontal,
-  Volume2,
-  Scan,
   SwitchCamera,
+  Upload,
   AlertCircle,
-  Loader2
+  Loader2,
+  Download,
+  X,
+  Grid3X3
 } from 'lucide-react';
 import {
   CameraDeviceInfo,
   CameraPermissionState,
-  CINEMA_SCENE_PRESETS,
   CinemaSourceId,
   DualRecorderService
 } from '../services/dualRecorder';
-import { calculateRecommendedBitrate } from '../engine/cropMath';
-import { CameraSettings, DualRecordingSession, FrameRate, RecordingMode, VideoResolution } from '../types/camera';
+import { triggerDownload } from '../services/zipExporter';
+import { CameraSettings, DualRecordingSession, RecordingMode } from '../types/camera';
 
 interface CameraViewfinderProps {
   recorder: DualRecorderService;
   settings: CameraSettings;
   onUpdateSettings: (settings: CameraSettings) => void;
   onRecordingCompleted: (session: DualRecordingSession) => void;
-  onOpenFraming: () => void;
+  onOpenGallery: () => void;
   onOpenSettings: () => void;
+}
+
+type CaptureKind = 'PHOTO' | 'VIDEO';
+
+interface SavedPhotoToast {
+  vertical?: { blob: Blob; url: string; filename: string };
+  horizontal?: { blob: Blob; url: string; filename: string };
 }
 
 export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
@@ -40,33 +43,36 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   settings,
   onUpdateSettings,
   onRecordingCompleted,
-  onOpenFraming,
+  onOpenGallery,
   onOpenSettings
 }) => {
-  const monitorCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const miniVertRef = useRef<HTMLCanvasElement | null>(null);
-  const miniHorizRef = useRef<HTMLCanvasElement | null>(null);
-  const monitorContainerRef = useRef<HTMLDivElement | null>(null);
+  const mainCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pipCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const viewfinderRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const [captureKind, setCaptureKind] = useState<CaptureKind>('VIDEO');
   const [isRecording, setIsRecording] = useState(false);
   const [elapsedMs, setElapsedMs] = useState(0);
+  const [recStartWall, setRecStartWall] = useState(0);
+  const [countdown, setCountdown] = useState<number | null>(null);
+  const [shutterFlash, setShutterFlash] = useState(false);
+  const [photoToast, setPhotoToast] = useState<SavedPhotoToast | null>(null);
+  const [swapMainAndPip, setSwapMainAndPip] = useState(false);
+
   const [activeSource, setActiveSource] = useState<CinemaSourceId>(recorder.getActiveSource());
   const [permState, setPermState] = useState<CameraPermissionState>(recorder.getPermissionState());
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [hasAudioTrack, setHasAudioTrack] = useState<boolean>(recorder.hasMicrophone());
-  const [deviceLabels, setDeviceLabels] = useState(recorder.getDeviceLabels());
   const [videoDevices, setVideoDevices] = useState<CameraDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(recorder.getActiveVideoDeviceId());
   const [facing, setFacing] = useState<'user' | 'environment'>(recorder.getFacingMode());
-
   const [isMuted, setIsMuted] = useState(recorder.isMuted);
-  const [autoTrack, setAutoTrack] = useState(recorder.getAutoTrack());
+
   const [isDraggingCrop, setIsDraggingCrop] = useState(false);
   const [vPan, setVPan] = useState(recorder.cropOffsets.vertical.pan);
-  const [audioLevels, setAudioLevels] = useState<[number, number]>([0, 0]);
-  const [recStartWall, setRecStartWall] = useState(0);
-  const [countdown, setCountdown] = useState<number | null>(null);
+  const [srcDims, setSrcDims] = useState(recorder.getSourceDimensions());
+  const [audioLevel, setAudioLevel] = useState(0);
 
   const activateCamera = useCallback(
     async (targetFacing: 'user' | 'environment' = facing, deviceId?: string) => {
@@ -77,8 +83,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       const res = await recorder.initWebcam(targetFacing, deviceId);
       setPermState(res.state);
       setHasAudioTrack(res.hasAudio);
-      setDeviceLabels(recorder.getDeviceLabels());
       setFacing(targetFacing);
+      setSrcDims(recorder.getSourceDimensions());
 
       if (res.isReal) {
         const list = await recorder.listVideoDevices();
@@ -91,14 +97,18 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     [facing, recorder]
   );
 
-  // Immediately request real physical camera & microphone on first mount
+  // Immediately request real physical camera & microphone on mount
   useEffect(() => {
-    if (!recorder.isLiveCameraActive() && recorder.getActiveSource() === 'webcam' && recorder.getPermissionState() === 'idle') {
+    if (
+      !recorder.isLiveCameraActive() &&
+      recorder.getActiveSource() === 'webcam' &&
+      recorder.getPermissionState() === 'idle'
+    ) {
       void activateCamera('environment');
     } else {
       setPermState(recorder.getPermissionState());
       setHasAudioTrack(recorder.hasMicrophone());
-      setDeviceLabels(recorder.getDeviceLabels());
+      setSrcDims(recorder.getSourceDimensions());
       if (recorder.isLiveCameraActive()) {
         setSelectedDeviceId(recorder.getActiveVideoDeviceId());
         void recorder.listVideoDevices().then(setVideoDevices);
@@ -107,46 +117,53 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Sync settings into engine
+  // Keep recorder settings synchronized
   useEffect(() => {
     recorder.settings = settings;
     recorder.audioEnabled = settings.audioEnabled;
   }, [settings, recorder]);
 
-  // Live compositor loop: master monitor + simultaneous 9:16 & 16:9 mini-monitors + real microphone VU bars
+  // Which canvas goes to main viewfinder vs top-right PiP
+  const showLandscapeMain =
+    settings.mode === 'LANDSCAPE' || (settings.mode === 'DUAL' && swapMainAndPip);
+  const showPip = settings.mode === 'DUAL';
+
+  // Live 60fps canvas blitting from the shared camera engine
   useEffect(() => {
     let rafId = 0;
-    let meterTick = 0;
+    let tick = 0;
 
     const loop = () => {
-      const mSrc = recorder.getMasterCanvas();
       const vSrc = recorder.getVerticalCanvas();
       const hSrc = recorder.getHorizontalCanvas();
+      const primarySrc = showLandscapeMain ? hSrc : vSrc;
+      const secondarySrc = showLandscapeMain ? vSrc : hSrc;
 
-      if (monitorCanvasRef.current) {
-        const ctx = monitorCanvasRef.current.getContext('2d');
+      if (mainCanvasRef.current) {
+        const c = mainCanvasRef.current;
+        const ctx = c.getContext('2d');
         if (ctx) {
-          ctx.drawImage(mSrc, 0, 0, monitorCanvasRef.current.width, monitorCanvasRef.current.height);
-        }
-      }
-      if (miniVertRef.current) {
-        const ctx = miniVertRef.current.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(vSrc, 0, 0, miniVertRef.current.width, miniVertRef.current.height);
-        }
-      }
-      if (miniHorizRef.current) {
-        const ctx = miniHorizRef.current.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(hSrc, 0, 0, miniHorizRef.current.width, miniHorizRef.current.height);
+          ctx.drawImage(primarySrc, 0, 0, c.width, c.height);
         }
       }
 
-      meterTick++;
-      if (meterTick % 3 === 0) {
-        setAudioLevels(recorder.getAudioLevels());
-        if (recorder.getAutoTrack()) {
-          setVPan(recorder.cropOffsets.vertical.pan);
+      if (pipCanvasRef.current && showPip) {
+        const c = pipCanvasRef.current;
+        const ctx = c.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(secondarySrc, 0, 0, c.width, c.height);
+        }
+      }
+
+      tick++;
+      if (tick % 8 === 0) {
+        const [l, r] = recorder.getAudioLevels();
+        setAudioLevel(Math.max(l, r));
+        if (recorder.isLiveCameraActive()) {
+          const d = recorder.getSourceDimensions();
+          setSrcDims((prev) =>
+            prev.width !== d.width || prev.height !== d.height ? d : prev
+          );
         }
       }
 
@@ -155,9 +172,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
     rafId = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(rafId);
-  }, [recorder]);
+  }, [recorder, showLandscapeMain, showPip]);
 
-  // Recording timecode clock
+  // Active recording timecode clock
   useEffect(() => {
     if (!isRecording) {
       setElapsedMs(0);
@@ -180,15 +197,38 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     setIsRecording(true);
   };
 
-  const handleToggleRecord = async () => {
+  const handlePhotoCapture = async () => {
+    setCameraError(null);
+    setShutterFlash(true);
+    window.setTimeout(() => setShutterFlash(false), 180);
+
+    const res = await recorder.captureDualPhoto(settings.mode);
+    if (!res.ok) {
+      setCameraError(res.error || 'Photo capture failed.');
+      return;
+    }
+
+    if (res.vertical) triggerDownload(res.vertical.blob, res.vertical.filename);
+    if (res.horizontal) triggerDownload(res.horizontal.blob, res.horizontal.filename);
+    setPhotoToast({ vertical: res.vertical, horizontal: res.horizontal });
+    window.setTimeout(() => {
+      setPhotoToast((prev) => (prev?.vertical?.url === res.vertical?.url ? null : prev));
+    }, 6000);
+  };
+
+  const handleShutterPress = async () => {
     if (countdown !== null) {
       setCountdown(null);
       return;
     }
 
-    // If user clicks record while on webcam without permission yet, request permission first
     if (!isRecording && activeSource === 'webcam' && permState !== 'granted') {
       await activateCamera(facing);
+      return;
+    }
+
+    if (captureKind === 'PHOTO') {
+      await handlePhotoCapture();
       return;
     }
 
@@ -217,15 +257,22 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   };
 
   const handleFlipCamera = () => {
-    const nextFacing = facing === 'environment' ? 'user' : 'environment';
-    void activateCamera(nextFacing);
+    if (isRecording) return;
+    if (videoDevices.length > 1) {
+      const idx = videoDevices.findIndex((d) => d.deviceId === selectedDeviceId);
+      const next = videoDevices[(idx + 1) % videoDevices.length];
+      setSelectedDeviceId(next.deviceId);
+      void activateCamera(facing === 'environment' ? 'user' : 'environment', next.deviceId);
+    } else {
+      const nextFacing = facing === 'environment' ? 'user' : 'environment';
+      void activateCamera(nextFacing);
+    }
   };
 
-  const handleSelectScene = (sceneId: Exclude<CinemaSourceId, 'webcam' | 'upload'>) => {
-    setCameraError(null);
-    recorder.setScene(sceneId);
-    setActiveSource(sceneId);
-    setVPan(recorder.cropOffsets.vertical.pan);
+  const handleToggleMute = () => {
+    const next = !isMuted;
+    setIsMuted(next);
+    recorder.setMuted(next);
   };
 
   const handleUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -235,697 +282,516 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     const res = await recorder.loadUploadedVideo(file);
     if (res.ok) {
       setActiveSource('upload');
+      setSrcDims({ width: res.width, height: res.height });
     } else {
       setCameraError('Could not decode selected video clip. Try MP4 or WebM.');
     }
     e.target.value = '';
   };
 
-  // Direct pointer drag manipulation for 9:16 vertical crop box on the monitor
-  const updatePanFromPointer = (clientX: number) => {
-    const rect = monitorContainerRef.current?.getBoundingClientRect();
-    if (!rect || rect.width <= 0) return;
-    const relX = (clientX - rect.left) / rect.width;
-    const cropWidthFrac = 9 / 16 / (16 / 9);
-    const maxPanFrac = (1 - cropWidthFrac) / 2;
-    let pan = (relX - 0.5) / maxPanFrac;
-    pan = Math.max(-1, Math.min(1, pan));
-    if (Math.abs(pan) < 0.04) pan = 0;
-    if (autoTrack) {
-      setAutoTrack(false);
-      recorder.setAutoTrack(false);
-    }
-    setVPan(pan);
-    recorder.cropOffsets.vertical.pan = pan;
-  };
+  // Drag horizontally inside the 9:16 viewfinder to pan the crop window
+  const panStartXRef = useRef(0);
+  const panStartValRef = useRef(0);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (settings.mode === 'LANDSCAPE' || (activeSource === 'webcam' && permState !== 'granted')) return;
+    if (showLandscapeMain || (activeSource === 'webcam' && permState !== 'granted')) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     setIsDraggingCrop(true);
-    updatePanFromPointer(e.clientX);
+    panStartXRef.current = e.clientX;
+    panStartValRef.current = vPan;
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isDraggingCrop) return;
-    updatePanFromPointer(e.clientX);
+    const width = viewfinderRef.current?.getBoundingClientRect().width || 360;
+    const delta = (e.clientX - panStartXRef.current) / (width * 0.45);
+    let next = Math.max(-1, Math.min(1, panStartValRef.current - delta));
+    if (Math.abs(next) < 0.04) next = 0;
+    setVPan(next);
+    recorder.cropOffsets.vertical.pan = next;
   };
 
   const handlePointerUp = () => {
     setIsDraggingCrop(false);
   };
 
-  const handleToggleMute = () => {
-    const next = !isMuted;
-    setIsMuted(next);
-    recorder.setMuted(next);
-  };
-
-  const handleToggleAutoTrack = () => {
-    const next = !autoTrack;
-    setAutoTrack(next);
-    recorder.setAutoTrack(next);
-  };
-
   const isCameraBlockedOrWaiting = activeSource === 'webcam' && permState !== 'granted';
-  const cropWidthPct = (9 / 16 / (16 / 9)) * 100;
-  const cropLeftPct = 50 + vPan * ((100 - cropWidthPct) / 2) - cropWidthPct / 2;
+  const isLiveReady =
+    (activeSource === 'webcam' && permState === 'granted') || activeSource === 'upload';
 
-  const isHevc = settings.codec.includes('HEVC');
-  const bitrateBps = calculateRecommendedBitrate(settings.resolution, settings.fps, isHevc);
-  const bitrateMbps = Number((bitrateBps / 1_000_000).toFixed(1));
-  const estMbPerMinSingle = Math.round((bitrateBps * 60) / 8 / 1_000_000);
-  const estMbPerMinTotal = settings.mode === 'DUAL' ? estMbPerMinSingle * 2 : estMbPerMinSingle;
+  const audioStatusText = !isLiveReady
+    ? 'Mic ready'
+    : activeSource === 'webcam' && !hasAudioTrack
+    ? 'No mic'
+    : isMuted
+    ? 'Muted'
+    : `${settings.audioSampleRate / 1000} kHz live`;
+
+  const modeOptions: { id: RecordingMode; label: string }[] = [
+    { id: 'DUAL', label: 'Dual Output' },
+    { id: 'PORTRAIT', label: '9:16 Only' },
+    { id: 'LANDSCAPE', label: '16:9 Only' }
+  ];
 
   const timecode = recorder.formatTimecode(elapsedMs / 1000, settings.fps);
-  const srcDims = recorder.getSourceDimensions();
-  const vuBars = 12;
 
   return (
-    <div className="w-full max-w-[1440px] mx-auto px-5 sm:px-8 py-6 lg:py-8 space-y-6">
-      {/* Header Row */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+    <div className="flex-1 w-full bg-[#090A0D] flex flex-col items-center justify-between overflow-x-hidden">
+      <div
+        className={`w-full flex-1 flex flex-col justify-between px-4 sm:px-5 pt-2 pb-5 transition-all duration-200 ${
+          settings.mode === 'LANDSCAPE' ? 'max-w-[780px]' : 'max-w-[460px]'
+        }`}
+      >
+        {/* Top Camera Utility Bar (mirrors reference layout) */}
         <div>
-          <h1 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-white text-balance">
-            Live dual-format camera
-          </h1>
-          <p className="text-sm text-[#A1A1AA] mt-1">
-            {activeSource === 'webcam' && permState === 'granted'
-              ? `${deviceLabels.camera || 'Active camera'} · ${hasAudioTrack ? deviceLabels.mic || 'Microphone connected' : 'Video only (no mic)'}`
-              : 'Records your real camera and microphone into synchronized 9:16 vertical and 16:9 widescreen files.'}
-          </p>
-        </div>
+          <div className="flex items-center justify-between gap-3 h-11 border-b border-white/[0.08]">
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={onOpenGallery}
+                aria-label="Open Vault recordings"
+                title="Open Vault"
+                className="w-9 h-9 -ml-1.5 rounded-lg flex items-center justify-center text-[#E4E4E7] hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
+              >
+                <ChevronLeft className="w-5 h-5" />
+              </button>
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                aria-label="Camera and audio settings"
+                title="Rig Settings"
+                className="w-9 h-9 rounded-lg flex items-center justify-center text-[#E4E4E7] hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
+              >
+                <SlidersHorizontal className="w-[18px] h-[18px]" />
+              </button>
+            </div>
 
-        <div className="flex items-center gap-4 text-xs text-[#A1A1AA] font-mono-tech shrink-0">
-          <span>{srcDims.width}×{srcDims.height}</span>
-          <span aria-hidden="true">·</span>
-          <span>{settings.fps} fps</span>
-          <span aria-hidden="true">·</span>
-          <span>
-            {!hasAudioTrack
-              ? 'Mic off'
-              : isMuted
-              ? 'Mic muted'
-              : `${settings.audioSampleRate / 1000} kHz live`}
-          </span>
-        </div>
-      </div>
+            <div className="flex items-center gap-2 text-[11px] sm:text-xs font-mono-tech text-[#D4D4D8] truncate">
+              {isRecording ? (
+                <>
+                  <span className="w-2 h-2 rounded-full bg-[#EF3B2D] animate-tally shrink-0" />
+                  <span className="text-[#EF3B2D] font-semibold">REC</span>
+                  <span className="text-white">{timecode}</span>
+                </>
+              ) : (
+                <>
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      isLiveReady
+                        ? isMuted
+                          ? 'bg-[#F59E0B]'
+                          : 'bg-[#22C55E]'
+                        : 'bg-[#52525B]'
+                    }`}
+                  />
+                  <span className="truncate">
+                    {isLiveReady
+                      ? `${srcDims.width}×${srcDims.height} · ${settings.fps} fps · ${audioStatusText}`
+                      : permState === 'requesting'
+                      ? 'Requesting camera…'
+                      : `${settings.fps} fps · Camera off`}
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
 
-      {/* Main Asymmetric Cinema Desk */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-        {/* Live Camera Viewfinder */}
-        <div className="lg:col-span-8 flex flex-col gap-3">
+          {/* Output Mode Segmented Control Pill */}
           <div
-            ref={monitorContainerRef}
+            role="tablist"
+            aria-label="Recording format mode"
+            className="mt-3.5 flex items-center p-1 rounded-full bg-[#111317] border border-white/[0.08]"
+          >
+            {modeOptions.map((item) => {
+              const selected = settings.mode === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  disabled={isRecording}
+                  onClick={() => {
+                    onUpdateSettings({ ...settings, mode: item.id });
+                    if (item.id !== 'DUAL') setSwapMainAndPip(false);
+                  }}
+                  className={`flex-1 py-2 px-3 rounded-full text-xs sm:text-[13px] font-medium transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
+                    selected
+                      ? 'bg-[#1D2129] text-white border border-white/[0.16] shadow-sm'
+                      : 'text-[#8E929B] hover:text-white border border-transparent'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Center Hero Live Camera Viewfinder */}
+        <div className="my-4 flex-1 flex items-center justify-center min-h-0">
+          <div
+            ref={viewfinderRef}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
-            className={`relative w-full aspect-[16/9] rounded-xl overflow-hidden bg-[#070809] border border-white/[0.1] select-none touch-none ${
-              !isCameraBlockedOrWaiting && settings.mode !== 'LANDSCAPE' ? 'cursor-ew-resize' : 'cursor-default'
+            className={`relative w-full overflow-hidden rounded-[22px] bg-[#060709] select-none touch-none ${
+              showLandscapeMain
+                ? 'aspect-[16/9] max-h-[62vh] border-[1.5px] border-[#F59E0B]/85 shadow-[0_0_24px_rgba(245,158,11,0.16)]'
+                : 'aspect-[9/16] max-h-[58vh] sm:max-h-[62vh] border border-white/[0.08] cursor-ew-resize'
             }`}
           >
-            {/* Shared Master Sensor Feed */}
+            {/* Primary Live Camera Canvas */}
             <canvas
-              ref={monitorCanvasRef}
-              width={1280}
-              height={720}
+              ref={mainCanvasRef}
+              width={showLandscapeMain ? 1280 : 720}
+              height={showLandscapeMain ? 720 : 1280}
               className="w-full h-full object-cover block"
             />
 
-            {/* Honest Camera & Microphone Permission Overlay (never fakes a static photo as camera) */}
+            {/* Optional Rule of Thirds Grid */}
+            {!isCameraBlockedOrWaiting && settings.gridLines && (
+              <div className="absolute inset-0 pointer-events-none grid grid-cols-3 grid-rows-3 opacity-35">
+                <div className="border-r border-b border-white/25" />
+                <div className="border-r border-b border-white/25" />
+                <div className="border-b border-white/25" />
+                <div className="border-r border-b border-white/25" />
+                <div className="border-r border-b border-white/25" />
+                <div className="border-b border-white/25" />
+                <div className="border-r border-b border-white/25" />
+                <div className="border-r border-b border-white/25" />
+                <div />
+              </div>
+            )}
+
+            {/* Subtle Translucent Corner Framing Brackets (exact match to screenshot) */}
+            {!isCameraBlockedOrWaiting && !showLandscapeMain && (
+              <>
+                <div
+                  aria-hidden="true"
+                  className="absolute top-3.5 left-3.5 w-7 h-7 border-t-[1.5px] border-l-[1.5px] border-white/45 rounded-tl-md pointer-events-none"
+                />
+                <div
+                  aria-hidden="true"
+                  className="absolute bottom-3.5 right-3.5 w-7 h-7 border-b-[1.5px] border-r-[1.5px] border-white/45 rounded-br-md pointer-events-none"
+                />
+              </>
+            )}
+
+            {/* Top-Right Picture-in-Picture Secondary Live Stream */}
+            {!isCameraBlockedOrWaiting && showPip && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSwapMainAndPip((prev) => !prev);
+                }}
+                onPointerDown={(e) => e.stopPropagation()}
+                title={`Tap to swap ${showLandscapeMain ? '9:16' : '16:9'} to main preview`}
+                className={`absolute top-3 right-3 overflow-hidden rounded-xl bg-black transition-transform active:scale-95 cursor-pointer z-10 ${
+                  showLandscapeMain
+                    ? 'w-[22%] aspect-[9/16] border-[1.5px] border-[#22C55E] shadow-[0_0_20px_rgba(34,197,94,0.28)]'
+                    : 'w-[44%] aspect-[16/9] border-[1.5px] border-[#F59E0B] shadow-[0_0_20px_rgba(245,158,11,0.28)]'
+                }`}
+              >
+                <canvas
+                  ref={pipCanvasRef}
+                  width={showLandscapeMain ? 180 : 320}
+                  height={showLandscapeMain ? 320 : 180}
+                  className="w-full h-full object-cover block"
+                />
+                <span
+                  className={`absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/65 backdrop-blur-sm text-[10px] font-mono-tech font-medium leading-none ${
+                    showLandscapeMain ? 'text-[#4ADE80]' : 'text-[#FBBF24]'
+                  }`}
+                >
+                  {showLandscapeMain ? '9:16' : '16:9'}
+                </span>
+              </button>
+            )}
+
+            {/* Bottom-Left Active Ratio Label */}
+            {!isCameraBlockedOrWaiting && (
+              <span
+                className={`absolute bottom-3 left-3 px-2.5 py-1 rounded-md bg-black/60 backdrop-blur-sm text-[11px] font-mono-tech font-medium leading-none pointer-events-none ${
+                  showLandscapeMain ? 'text-[#FBBF24]' : 'text-[#4ADE80]'
+                }`}
+              >
+                {showLandscapeMain ? '16:9' : '9:16'}
+              </span>
+            )}
+
+            {/* Pan Indicator (only while actively dragging 9:16 crop) */}
+            {!isCameraBlockedOrWaiting && isDraggingCrop && !showLandscapeMain && (
+              <div className="absolute top-3.5 left-1/2 -translate-x-1/2 px-2.5 py-1 rounded-full bg-black/70 backdrop-blur-sm text-[11px] font-mono-tech text-white pointer-events-none">
+                Crop {vPan === 0 ? 'Center' : `${vPan > 0 ? '+' : ''}${Math.round(vPan * 100)}%`}
+              </div>
+            )}
+
+            {/* Subtle Live Mic Activity Bar (top-center when active & unmuted in Video mode) */}
+            {!isCameraBlockedOrWaiting && isRecording && hasAudioTrack && !isMuted && (
+              <div className="absolute bottom-3.5 left-1/2 -translate-x-1/2 flex items-center gap-1 pointer-events-none">
+                {Array.from({ length: 5 }).map((_, i) => {
+                  const active = audioLevel >= (i + 1) * 0.16;
+                  return (
+                    <span
+                      key={i}
+                      className="w-1 rounded-full transition-all duration-75"
+                      style={{
+                        height: active ? `${6 + i * 2}px` : '4px',
+                        backgroundColor: active
+                          ? i === 4
+                            ? '#F59E0B'
+                            : '#4ADE80'
+                          : 'rgba(255,255,255,0.25)'
+                      }}
+                    />
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Countdown Overlay */}
+            {countdown !== null && (
+              <div className="absolute inset-0 bg-black/50 flex items-center justify-center pointer-events-none z-20">
+                <span className="font-display text-7xl font-semibold text-white tabular-nums">
+                  {countdown}
+                </span>
+              </div>
+            )}
+
+            {/* Photo Shutter Flash */}
+            {shutterFlash && (
+              <div className="absolute inset-0 bg-white/85 pointer-events-none z-30" />
+            )}
+
+            {/* Honest Camera & Mic Permission Overlay (never displays a baked fake image) */}
             {isCameraBlockedOrWaiting && (
-              <div className="absolute inset-0 bg-[#070809]/95 flex flex-col items-center justify-center p-6 text-center z-20">
+              <div className="absolute inset-0 bg-[#07080B] flex flex-col items-center justify-center p-6 text-center z-20">
                 {permState === 'requesting' ? (
-                  <div className="space-y-3 max-w-md">
-                    <Loader2 className="w-8 h-8 text-[#F59E0B] animate-spin mx-auto" />
-                    <h2 className="font-display text-lg font-medium text-white">
-                      Waiting for camera and microphone permission
+                  <div className="space-y-3 max-w-[260px]">
+                    <Loader2 className="w-7 h-7 text-[#F59E0B] animate-spin mx-auto" />
+                    <h2 className="font-display text-base font-medium text-white">
+                      Waiting for camera access
                     </h2>
-                    <p className="text-xs text-[#A1A1AA] leading-relaxed">
-                      Approve the browser prompt to start streaming your live camera and microphone into both 9:16 and 16:9 recorders.
+                    <p className="text-xs text-[#8E929B] leading-relaxed">
+                      Allow camera and microphone permissions in your browser to start the live dual viewfinder.
                     </p>
                   </div>
                 ) : (
-                  <div className="space-y-4 max-w-md">
-                    <div className="w-12 h-12 rounded-full bg-[#171A1E] border border-white/10 flex items-center justify-center mx-auto">
+                  <div className="space-y-4 max-w-[280px]">
+                    <div className="w-12 h-12 rounded-full bg-[#15181F] border border-white/10 flex items-center justify-center mx-auto">
                       {permState === 'denied' || permState === 'unavailable' ? (
-                        <AlertCircle className="w-6 h-6 text-[#F59E0B]" />
+                        <AlertCircle className="w-5 h-5 text-[#F59E0B]" />
                       ) : (
-                        <Camera className="w-6 h-6 text-white" />
+                        <Camera className="w-5 h-5 text-white" />
                       )}
                     </div>
                     <div className="space-y-1.5">
-                      <h2 className="font-display text-xl font-semibold text-white">
+                      <h2 className="font-display text-lg font-semibold text-white">
                         {permState === 'denied'
                           ? 'Camera permission blocked'
                           : permState === 'unavailable'
-                          ? 'No camera available on this device'
-                          : 'Enable camera and microphone'}
+                          ? 'No camera detected'
+                          : 'Enable camera & mic'}
                       </h2>
-                      <p className="text-xs text-[#A1A1AA] leading-relaxed">
+                      <p className="text-xs text-[#8E929B] leading-relaxed">
                         {cameraError ||
-                          'DuoCapture needs your physical camera and microphone to capture live synchronized 9:16 and 16:9 video.'}
+                          'Use your live camera and microphone to capture synchronized 9:16 and 16:9 photos or video.'}
                       </p>
                     </div>
-
-                    <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                    <div className="flex flex-col gap-2.5 pt-1">
                       <button
                         type="button"
                         onClick={() => void activateCamera(facing)}
-                        className="flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#E53935] hover:bg-[#DC2626] text-white text-xs font-semibold transition-colors cursor-pointer"
+                        className="w-full py-2.5 px-4 rounded-full bg-[#EF3B2D] hover:bg-[#DC2626] text-white text-xs font-semibold transition-colors cursor-pointer"
                       >
-                        <Camera className="w-4 h-4" />
-                        <span>{permState === 'denied' ? 'Retry Camera Access' : 'Allow Camera & Mic'}</span>
+                        {permState === 'denied' ? 'Retry Camera Access' : 'Allow Camera & Mic'}
                       </button>
-
                       <button
                         type="button"
                         onClick={() => fileInputRef.current?.click()}
-                        className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#171A1E] hover:bg-[#1F2329] text-white text-xs font-medium border border-white/10 transition-colors cursor-pointer"
+                        className="w-full py-2 px-4 rounded-full bg-[#15181F] hover:bg-[#1D2129] text-[#D4D4D8] text-xs font-medium border border-white/10 transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
                       >
-                        <Upload className="w-4 h-4" />
-                        <span>Upload Video</span>
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Upload Video Instead</span>
                       </button>
                     </div>
-
-                    <p className="text-[11px] text-[#71717A] pt-2">
-                      No webcam attached? Use Upload Video above or pick an optional sample scene below to test crop framing.
-                    </p>
                   </div>
                 )}
               </div>
             )}
 
-            {/* Optical Framing Guides (active whenever a live camera, clip, or scene is streaming) */}
-            {!isCameraBlockedOrWaiting && (
-              <>
-                <div
-                  className="absolute inset-0 pointer-events-none"
-                  style={{
-                    background:
-                      'linear-gradient(to bottom, rgba(0,0,0,0.5) 0%, rgba(0,0,0,0) 20%, rgba(0,0,0,0) 78%, rgba(0,0,0,0.6) 100%)'
-                  }}
-                />
-
-                <div className="absolute inset-0 pointer-events-none">
-                  {settings.gridLines && (
-                    <div className="absolute inset-0 grid grid-cols-3 grid-rows-3">
-                      <div className="border-r border-b border-white/[0.14]" />
-                      <div className="border-r border-b border-white/[0.14]" />
-                      <div className="border-b border-white/[0.14]" />
-                      <div className="border-r border-b border-white/[0.14]" />
-                      <div className="border-r border-b border-white/[0.14]" />
-                      <div className="border-b border-white/[0.14]" />
-                      <div className="border-r border-b border-white/[0.14]" />
-                      <div className="border-r border-b border-white/[0.14]" />
-                      <div />
-                    </div>
-                  )}
-
-                  {settings.mode !== 'LANDSCAPE' && (
-                    <>
-                      <div
-                        className="absolute top-0 bottom-0 left-0 bg-black/38"
-                        style={{ width: `${Math.max(0, cropLeftPct)}%` }}
-                      />
-                      <div
-                        className="absolute top-0 bottom-0 right-0 bg-black/38"
-                        style={{ width: `${Math.max(0, 100 - (cropLeftPct + cropWidthPct))}%` }}
-                      />
-                    </>
-                  )}
-
-                  {settings.mode !== 'PORTRAIT' && (
-                    <div className="absolute inset-2 border border-[#F59E0B]/45 rounded-sm">
-                      <span className="absolute top-2 left-2.5 text-[11px] font-mono-tech text-[#F59E0B]">
-                        16:9
-                      </span>
-                    </div>
-                  )}
-
-                  {settings.mode !== 'LANDSCAPE' && (
-                    <div
-                      className="absolute top-0 bottom-0 border-x border-[#22C55E]"
-                      style={{
-                        left: `${cropLeftPct}%`,
-                        width: `${cropWidthPct}%`
-                      }}
-                    >
-                      <div className="absolute top-2 left-2 w-3.5 h-3.5 border-t-2 border-l-2 border-[#22C55E]" />
-                      <div className="absolute top-2 right-2 w-3.5 h-3.5 border-t-2 border-r-2 border-[#22C55E]" />
-                      <div className="absolute bottom-2 left-2 w-3.5 h-3.5 border-b-2 border-l-2 border-[#22C55E]" />
-                      <div className="absolute bottom-2 right-2 w-3.5 h-3.5 border-b-2 border-r-2 border-[#22C55E]" />
-
-                      <div
-                        className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 transition-opacity ${
-                          Math.abs(vPan) < 0.04 ? 'opacity-90' : 'opacity-40'
-                        }`}
+            {/* Photo Saved Confirmation Toast inside viewfinder */}
+            {photoToast && (
+              <div className="absolute inset-x-3 bottom-12 bg-[#111317]/95 backdrop-blur-md border border-white/12 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 z-20 animate-surface-enter">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-white">
+                    {photoToast.vertical && photoToast.horizontal
+                      ? 'Saved 9:16 & 16:9 photos'
+                      : photoToast.vertical
+                      ? 'Saved 9:16 photo'
+                      : 'Saved 16:9 photo'}
+                  </p>
+                  <div className="flex items-center gap-3 mt-0.5 text-[11px]">
+                    {photoToast.vertical && (
+                      <button
+                        type="button"
+                        onClick={() => triggerDownload(photoToast.vertical!.blob, photoToast.vertical!.filename)}
+                        className="text-[#4ADE80] hover:underline flex items-center gap-1 cursor-pointer"
                       >
-                        <Crosshair className="w-4 h-4 text-[#22C55E]" />
-                      </div>
-
-                      <div className="absolute bottom-3 inset-x-0 flex justify-center">
-                        <span className="flex items-center gap-1.5 text-[11px] font-mono-tech text-[#22C55E]">
-                          <MoveHorizontal className="w-3 h-3" />
-                          9:16 · {vPan === 0 ? 'CENTER' : `${vPan > 0 ? '+' : ''}${Math.round(vPan * 100)}%`}
-                        </span>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {/* Top Optical Readout */}
-                <div className="absolute top-4 inset-x-5 flex items-center justify-between text-xs font-mono-tech pointer-events-none">
-                  <div className="flex items-center gap-3">
-                    {isRecording ? (
-                      <span className="flex items-center gap-2 text-[#E53935] font-semibold">
-                        <span className="w-2 h-2 rounded-full bg-[#E53935] animate-tally" />
-                        REC
-                      </span>
-                    ) : (
-                      <span className="text-white/85">
-                        {activeSource === 'webcam'
-                          ? 'LIVE CAMERA'
-                          : activeSource === 'upload'
-                          ? 'UPLOADED CLIP'
-                          : 'SAMPLE SCENE'}
-                      </span>
+                        <Download className="w-3 h-3" />
+                        9:16
+                      </button>
                     )}
-                    <span className="text-white font-medium">{timecode}</span>
-                  </div>
-
-                  <div className="flex items-center gap-4 text-white/80">
-                    <span>{settings.codec === 'HEVC (H.265)' ? 'HEVC' : 'H.264'}</span>
-                    <span>{bitrateMbps} Mbps</span>
+                    {photoToast.horizontal && (
+                      <button
+                        type="button"
+                        onClick={() => triggerDownload(photoToast.horizontal!.blob, photoToast.horizontal!.filename)}
+                        className="text-[#FBBF24] hover:underline flex items-center gap-1 cursor-pointer"
+                      >
+                        <Download className="w-3 h-3" />
+                        16:9
+                      </button>
+                    )}
                   </div>
                 </div>
-
-                {countdown !== null && (
-                  <div className="absolute inset-0 bg-black/50 flex items-center justify-center pointer-events-none z-10">
-                    <span className="font-display text-8xl font-semibold text-white tabular-nums">
-                      {countdown}
-                    </span>
-                  </div>
-                )}
-
-                {/* Bottom Live Microphone VU Meter */}
-                <div className="absolute bottom-4 inset-x-5 flex items-center justify-between pointer-events-none">
-                  <div className="flex items-center gap-3">
-                    <span className="text-[11px] font-mono-tech text-white/80 flex items-center gap-1.5">
-                      {isMuted || !hasAudioTrack ? (
-                        <MicOff className="w-3.5 h-3.5 text-[#E53935]" />
-                      ) : (
-                        <Volume2 className="w-3.5 h-3.5 text-[#22C55E]" />
-                      )}
-                      {isMuted
-                        ? 'MIC MUTED'
-                        : activeSource === 'webcam' && !hasAudioTrack
-                        ? 'NO MIC'
-                        : `${settings.audioSampleRate / 1000} kHz`}
-                    </span>
-                    <div className="flex flex-col gap-[3px]" aria-label="Live microphone level meter">
-                      {[0, 1].map((ch) => (
-                        <div key={ch} className="flex items-center gap-[2px]">
-                          {Array.from({ length: vuBars }).map((_, idx) => {
-                            const threshold = (idx + 1) / vuBars;
-                            const active = !isMuted && audioLevels[ch] >= threshold * 0.85;
-                            const color = idx >= 10 ? '#E53935' : idx >= 8 ? '#F59E0B' : '#22C55E';
-                            return (
-                              <span
-                                key={idx}
-                                className="w-2 h-[3px] rounded-[1px]"
-                                style={{
-                                  backgroundColor: active ? color : 'rgba(255,255,255,0.16)'
-                                }}
-                              />
-                            );
-                          })}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  <span className="text-[11px] font-mono-tech text-white/70 hidden sm:inline">
-                    {settings.mode !== 'LANDSCAPE'
-                      ? 'Drag frame to reposition 9:16 crop'
-                      : 'Full 16:9 native capture'}
-                  </span>
-                </div>
-              </>
-            )}
-          </div>
-
-          {/* Source & Device Selector Strip */}
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                disabled={isRecording}
-                onClick={() => void activateCamera(facing)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                  activeSource === 'webcam'
-                    ? 'bg-[#171A1E] text-white border border-white/20'
-                    : 'text-[#A1A1AA] hover:text-white hover:bg-white/[0.04] border border-transparent'
-                }`}
-              >
-                <Camera className="w-3.5 h-3.5" />
-                <span>Live Camera</span>
-              </button>
-
-              {activeSource === 'webcam' && permState === 'granted' && (
                 <button
                   type="button"
-                  disabled={isRecording}
-                  onClick={handleFlipCamera}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-[#A1A1AA] hover:text-white hover:bg-white/[0.04] border border-transparent transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                  title="Switch front and rear camera"
+                  onClick={() => setPhotoToast(null)}
+                  className="p-1 text-[#8E929B] hover:text-white cursor-pointer"
+                  aria-label="Dismiss"
                 >
-                  <SwitchCamera className="w-3.5 h-3.5" />
-                  <span>{facing === 'environment' ? 'Rear' : 'Front'}</span>
+                  <X className="w-3.5 h-3.5" />
                 </button>
-              )}
+              </div>
+            )}
+          </div>
+        </div>
 
-              {videoDevices.length > 1 && activeSource === 'webcam' && (
-                <select
-                  aria-label="Select camera device"
+        {/* Bottom Capture Mode Switcher & Iconic Shutter Row */}
+        <div className="pt-1 pb-2 flex flex-col items-center gap-4">
+          {cameraError && !isCameraBlockedOrWaiting && (
+            <p className="text-[11px] text-[#F59E0B] text-center">{cameraError}</p>
+          )}
+
+          {/* PHOTO | VIDEO Switcher */}
+          <div className="flex items-center justify-center gap-6" role="tablist" aria-label="Capture type">
+            {(['PHOTO', 'VIDEO'] as CaptureKind[]).map((kind) => {
+              const active = captureKind === kind;
+              return (
+                <button
+                  key={kind}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
                   disabled={isRecording}
-                  value={selectedDeviceId}
-                  onChange={(e) => {
-                    if (e.target.value) {
-                      setSelectedDeviceId(e.target.value);
-                      void activateCamera(facing, e.target.value);
-                    }
-                  }}
-                  className="px-2.5 py-1.5 rounded-lg bg-[#111315] border border-white/10 text-xs text-[#E4E4E7] max-w-[180px] truncate cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                  onClick={() => setCaptureKind(kind)}
+                  className={`text-xs sm:text-[13px] font-medium tracking-[0.08em] transition-colors cursor-pointer disabled:opacity-45 ${
+                    active ? 'text-white' : 'text-[#7C8088] hover:text-[#D4D4D8]'
+                  }`}
                 >
-                  {videoDevices.map((d) => (
-                    <option key={d.deviceId} value={d.deviceId}>
-                      {d.label}
-                    </option>
-                  ))}
-                </select>
-              )}
+                  {kind}
+                </button>
+              );
+            })}
+          </div>
 
+          {/* Shutter + Quiet Flanking Utility Controls */}
+          <div className="w-full flex items-center justify-between px-4">
+            {/* Left subtle utility controls: Mic Mute & Grid */}
+            <div className="flex items-center gap-2 min-w-[84px]">
+              <button
+                type="button"
+                onClick={handleToggleMute}
+                aria-label={isMuted ? 'Unmute microphone' : 'Mute microphone'}
+                title={isMuted ? 'Unmute microphone' : 'Mute microphone'}
+                className={`w-10 h-10 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                  isMuted
+                    ? 'bg-[#EF3B2D]/18 text-[#EF3B2D]'
+                    : 'bg-[#14161B] text-[#A1A1AA] hover:text-white'
+                }`}
+              >
+                {isMuted ? <MicOff className="w-[18px] h-[18px]" /> : <Mic className="w-[18px] h-[18px]" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => onUpdateSettings({ ...settings, gridLines: !settings.gridLines })}
+                aria-label="Toggle rule of thirds grid"
+                title="Grid lines"
+                className={`w-10 h-10 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                  settings.gridLines
+                    ? 'bg-[#F59E0B]/15 text-[#FBBF24]'
+                    : 'bg-[#14161B] text-[#A1A1AA] hover:text-white'
+                }`}
+              >
+                <Grid3X3 className="w-[17px] h-[17px]" />
+              </button>
+            </div>
+
+            {/* Iconic Dual-Ring Shutter Button */}
+            <button
+              type="button"
+              onClick={() => void handleShutterPress()}
+              aria-label={
+                isRecording
+                  ? 'Stop recording'
+                  : captureKind === 'PHOTO'
+                  ? 'Capture dual photo'
+                  : isCameraBlockedOrWaiting
+                  ? 'Enable camera and microphone'
+                  : 'Start dual recording'
+              }
+              className={`relative w-[78px] h-[78px] rounded-full flex items-center justify-center border-[2.5px] border-white/85 transition-transform duration-150 cursor-pointer active:scale-95 ${
+                captureKind === 'VIDEO'
+                  ? 'shadow-[0_0_28px_rgba(239,59,45,0.34)]'
+                  : 'shadow-[0_0_20px_rgba(255,255,255,0.16)]'
+              }`}
+            >
+              {captureKind === 'VIDEO' ? (
+                isRecording ? (
+                  <span className="w-7 h-7 rounded-[6px] bg-[#EF3B2D] transition-all duration-150" />
+                ) : (
+                  <span className="w-[62px] h-[62px] rounded-full bg-[#EF3B2D] hover:bg-[#E03224] transition-colors duration-150" />
+                )
+              ) : (
+                <span className="w-[62px] h-[62px] rounded-full bg-white hover:bg-[#E4E4E7] transition-colors duration-150" />
+              )}
+            </button>
+
+            {/* Right subtle utility controls: Upload clip & Flip Camera */}
+            <div className="flex items-center justify-end gap-2 min-w-[84px]">
               <button
                 type="button"
                 disabled={isRecording}
                 onClick={() => fileInputRef.current?.click()}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                  activeSource === 'upload'
-                    ? 'bg-[#171A1E] text-white border border-white/20'
-                    : 'text-[#A1A1AA] hover:text-white hover:bg-white/[0.04] border border-transparent'
-                }`}
+                aria-label="Upload video clip"
+                title="Upload video clip"
+                className="w-10 h-10 rounded-full bg-[#14161B] text-[#A1A1AA] hover:text-white flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40"
               >
-                <Upload className="w-3.5 h-3.5" />
-                <span>Upload Clip</span>
+                <Upload className="w-[17px] h-[17px]" />
               </button>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="video/*"
-                onChange={handleUploadFile}
-                className="hidden"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className="text-[#71717A]">Samples:</span>
-              {CINEMA_SCENE_PRESETS.map((scene) => (
-                <button
-                  key={scene.id}
-                  type="button"
-                  disabled={isRecording}
-                  onClick={() => handleSelectScene(scene.id)}
-                  className={`px-2 py-1 rounded text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                    activeSource === scene.id
-                      ? 'text-[#F59E0B] font-medium'
-                      : 'text-[#71717A] hover:text-[#E4E4E7]'
-                  }`}
-                >
-                  {scene.label}
-                </button>
-              ))}
-              {!isCameraBlockedOrWaiting && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAutoTrack(false);
-                    recorder.setAutoTrack(false);
-                    setVPan(0);
-                    recorder.cropOffsets.vertical.pan = 0;
-                    recorder.cropOffsets.horizontal.tilt = 0;
-                  }}
-                  className="flex items-center gap-1 pl-2 ml-1 border-l border-white/10 text-[#A1A1AA] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  title="Reset crop to optical center"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Center</span>
-                </button>
-              )}
-            </div>
-          </div>
-
-          {cameraError && !isCameraBlockedOrWaiting && (
-            <p className="text-xs text-[#F59E0B]">{cameraError}</p>
-          )}
-        </div>
-
-        {/* Right Machined Graphite Control Deck */}
-        <aside className="lg:col-span-4 bg-[#111315] border border-white/[0.08] rounded-xl flex flex-col justify-between">
-          <div>
-            {/* Mode & Simultaneous Mini Dual-Output Previews */}
-            <div className="p-5 border-b border-white/[0.08] space-y-4">
-              <div className="flex items-center p-1 rounded-lg bg-[#090A0B]" role="tablist" aria-label="Recording mode">
-                {(
-                  [
-                    { id: 'DUAL', label: 'Dual Output' },
-                    { id: 'PORTRAIT', label: '9:16 Only' },
-                    { id: 'LANDSCAPE', label: '16:9 Only' }
-                  ] as { id: RecordingMode; label: string }[]
-                ).map((item) => {
-                  const selected = settings.mode === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={selected}
-                      disabled={isRecording}
-                      onClick={() => onUpdateSettings({ ...settings, mode: item.id })}
-                      className={`flex-1 py-1.5 px-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
-                        selected ? 'bg-[#1F2329] text-white' : 'text-[#A1A1AA] hover:text-white'
-                      }`}
-                    >
-                      {item.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="grid grid-cols-12 gap-3 items-center">
-                <div className="col-span-4 space-y-1.5">
-                  <div
-                    className={`aspect-[9/16] rounded-md overflow-hidden bg-black border transition-opacity ${
-                      settings.mode === 'LANDSCAPE'
-                        ? 'opacity-30 border-white/10'
-                        : 'border-[#22C55E]/70'
-                    }`}
-                  >
-                    <canvas ref={miniVertRef} width={180} height={320} className="w-full h-full object-cover" />
-                  </div>
-                  <div className="text-[11px] font-mono-tech text-[#A1A1AA] flex items-center justify-between">
-                    <span className="text-[#22C55E]">9:16</span>
-                    <span>{settings.resolution === '4K' ? '2160×3840' : settings.resolution === '720P' ? '720×1280' : '1080×1920'}</span>
-                  </div>
-                </div>
-
-                <div className="col-span-8 space-y-1.5">
-                  <div
-                    className={`aspect-[16/9] rounded-md overflow-hidden bg-black border transition-opacity ${
-                      settings.mode === 'PORTRAIT'
-                        ? 'opacity-30 border-white/10'
-                        : 'border-[#F59E0B]/70'
-                    }`}
-                  >
-                    <canvas ref={miniHorizRef} width={320} height={180} className="w-full h-full object-cover" />
-                  </div>
-                  <div className="text-[11px] font-mono-tech text-[#A1A1AA] flex items-center justify-between">
-                    <span className="text-[#F59E0B]">16:9</span>
-                    <span>{settings.resolution === '4K' ? '3840×2160' : settings.resolution === '720P' ? '1280×720' : '1920×1080'}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Format Controls */}
-            <div className="p-5 border-b border-white/[0.08] space-y-4">
-              <div className="flex items-center justify-between gap-4">
-                <span className="text-xs text-[#A1A1AA]">Resolution</span>
-                <div className="flex items-center gap-1">
-                  {(['4K', '1080P', '720P'] as VideoResolution[]).map((res) => {
-                    const active = settings.resolution === res;
-                    return (
-                      <button
-                        key={res}
-                        type="button"
-                        disabled={isRecording}
-                        onClick={() => onUpdateSettings({ ...settings, resolution: res })}
-                        className={`px-2.5 py-1 rounded text-xs font-mono-tech font-medium transition-colors cursor-pointer disabled:opacity-50 ${
-                          active ? 'bg-[#F59E0B] text-[#090A0B]' : 'text-[#A1A1AA] hover:text-white hover:bg-white/[0.05]'
-                        }`}
-                      >
-                        {res}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between gap-4">
-                <span className="text-xs text-[#A1A1AA]">Frame rate</span>
-                <div className="flex items-center gap-1">
-                  {([24, 30, 60] as FrameRate[]).map((fps) => {
-                    const active = settings.fps === fps;
-                    return (
-                      <button
-                        key={fps}
-                        type="button"
-                        disabled={isRecording}
-                        onClick={() => onUpdateSettings({ ...settings, fps })}
-                        className={`px-2.5 py-1 rounded text-xs font-mono-tech font-medium transition-colors cursor-pointer disabled:opacity-50 ${
-                          active ? 'bg-[#F59E0B] text-[#090A0B]' : 'text-[#A1A1AA] hover:text-white hover:bg-white/[0.05]'
-                        }`}
-                      >
-                        {fps}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-4 gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={handleToggleMute}
-                  className={`flex flex-col items-center justify-center gap-1 py-2.5 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
-                    isMuted ? 'bg-[#E53935]/15 text-[#E53935]' : 'bg-[#090A0B] text-[#A1A1AA] hover:text-white'
-                  }`}
-                  title="Mute or unmute microphone"
-                >
-                  {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-                  <span>{isMuted ? 'Muted' : 'Mic'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => onUpdateSettings({ ...settings, gridLines: !settings.gridLines })}
-                  className={`flex flex-col items-center justify-center gap-1 py-2.5 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
-                    settings.gridLines ? 'bg-[#F59E0B]/15 text-[#F59E0B]' : 'bg-[#090A0B] text-[#A1A1AA] hover:text-white'
-                  }`}
-                  title="Toggle rule of thirds grid"
-                >
-                  <Grid3X3 className="w-4 h-4" />
-                  <span>Grid</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleToggleAutoTrack}
-                  className={`flex flex-col items-center justify-center gap-1 py-2.5 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
-                    autoTrack ? 'bg-[#22C55E]/15 text-[#22C55E]' : 'bg-[#090A0B] text-[#A1A1AA] hover:text-white'
-                  }`}
-                  title="Auto-pan 9:16 crop window smoothly"
-                >
-                  <Scan className="w-4 h-4" />
-                  <span>Track</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={onOpenSettings}
-                  className="flex flex-col items-center justify-center gap-1 py-2.5 rounded-lg text-[11px] font-medium bg-[#090A0B] text-[#A1A1AA] hover:text-white transition-colors cursor-pointer"
-                  title="Open encoder and audio settings"
-                >
-                  <SlidersHorizontal className="w-4 h-4" />
-                  <span>Rig</span>
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* Shutter & Throughput */}
-          <div className="p-5 flex flex-col items-center gap-4">
-            <div className="w-full flex items-center justify-between text-xs">
-              <div className="space-y-0.5">
-                <span className="text-[#A1A1AA] block">Estimated throughput</span>
-                <span className="font-mono-tech text-white font-medium">
-                  {bitrateMbps} Mbps · ~{estMbPerMinTotal} MB/min
-                </span>
-              </div>
               <button
                 type="button"
-                onClick={onOpenFraming}
-                className="flex items-center gap-1.5 text-xs font-medium text-[#F59E0B] hover:text-[#FBBF24] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                disabled={isRecording || isCameraBlockedOrWaiting}
+                onClick={handleFlipCamera}
+                aria-label="Switch camera"
+                title="Switch front/rear camera"
+                className="w-10 h-10 rounded-full bg-[#14161B] text-[#A1A1AA] hover:text-white flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40"
               >
-                <Maximize2 className="w-3.5 h-3.5" />
-                <span>Framing</span>
+                <SwitchCamera className="w-[18px] h-[18px]" />
               </button>
             </div>
-
-            <div className="flex items-center justify-center gap-6 py-1">
-              <button
-                type="button"
-                onClick={() => void handleToggleRecord()}
-                aria-label={
-                  isRecording
-                    ? 'Stop recording and auto-save'
-                    : isCameraBlockedOrWaiting
-                    ? 'Enable camera and microphone'
-                    : 'Start dual recording'
-                }
-                className={`relative w-[76px] h-[76px] rounded-full flex items-center justify-center border-[3px] transition-all duration-150 cursor-pointer active:scale-95 ${
-                  isRecording ? 'border-[#E53935]' : 'border-white/80 hover:border-white'
-                }`}
-              >
-                {isRecording ? (
-                  <span className="w-7 h-7 rounded-[6px] bg-[#E53935] transition-all duration-150" />
-                ) : (
-                  <span className="w-14 h-14 rounded-full bg-[#E53935] hover:bg-[#DC2626] transition-colors duration-150" />
-                )}
-              </button>
-            </div>
-
-            <p className="text-xs text-[#71717A] text-center">
-              {isRecording
-                ? 'Recording live — press stop to save both files automatically.'
-                : isCameraBlockedOrWaiting
-                ? 'Allow camera and microphone access to begin live recording.'
-                : `Auto-saves ${settings.mode === 'DUAL' ? '9:16 & 16:9 outputs' : 'selected output'} to Vault on stop.`}
-            </p>
           </div>
-        </aside>
-      </div>
 
-      {/* Bottom Specs Row */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 pt-4 border-t border-white/[0.08]">
-        <div>
-          <h2 className="text-sm font-medium text-white">01. Real Camera &amp; Mic Stream</h2>
-          <p className="text-xs text-[#A1A1AA] mt-1 leading-relaxed">
-            Opens your physical camera and microphone once, feeds live frames to both crop canvases, and records real audio into both files.
-          </p>
-        </div>
-        <div>
-          <h2 className="text-sm font-medium text-white">02. Hardware Mute &amp; VU Metering</h2>
-          <p className="text-xs text-[#A1A1AA] mt-1 leading-relaxed">
-            Real-time Web Audio frequency metering shows actual microphone levels; muting disables the live audio track directly.
-          </p>
-        </div>
-        <div>
-          <h2 className="text-sm font-medium text-white">03. Automatic Dual Save</h2>
-          <p className="text-xs text-[#A1A1AA] mt-1 leading-relaxed">
-            Stopping a take immediately finalizes both synchronized files in Vault and targets Movies/DuoCapture on Android.
-          </p>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="video/*"
+            onChange={handleUploadFile}
+            className="hidden"
+          />
         </div>
       </div>
     </div>
